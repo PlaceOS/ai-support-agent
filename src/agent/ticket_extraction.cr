@@ -1,5 +1,3 @@
-require "./model_connection"
-
 module AISupportAgent
   # What a ticket says, in the terms the agent can look up.
   struct TicketExtraction
@@ -42,41 +40,15 @@ module AISupportAgent
     )
     end
 
-    # This extraction with `other` layered on top: lists are unioned, a scalar
-    # in `other` wins when present.
-    def merge(other : TicketExtraction, method : String) : TicketExtraction
-      TicketExtraction.new(
-        summary: other.summary || summary,
-        category: other.category == "unknown" ? category : other.category,
-        environment: other.environment || environment,
-        module_ids: union(module_ids, other.module_ids),
-        system_ids: union(system_ids, other.system_ids),
-        zone_ids: union(zone_ids, other.zone_ids),
-        driver_ids: union(driver_ids, other.driver_ids),
-        hosts: union(hosts, other.hosts),
-        systems: union(systems, other.systems),
-        modules: union(modules, other.modules),
-        locations: union(locations, other.locations),
-        errors: union(errors, other.errors),
-        urgency: other.urgency || urgency,
-        evidence_requests: union(evidence_requests, other.evidence_requests),
-        method: method
-      )
-    end
-
     def targets? : Bool
       !(module_ids.empty? && system_ids.empty? && systems.empty? && modules.empty?)
     end
-
-    private def union(left : Array(String), right : Array(String)) : Array(String)
-      (left + right).map(&.strip).reject(&.empty?).uniq { |value| value.downcase }
-    end
   end
 
-  # Reads a ticket into a `TicketExtraction`: regular expressions first, then an
-  # optional language model pass layered on top. Never raises.
-  class TicketExtractor
-    include ModelConnection
+  # Reads the identifiers, hosts and urgency a ticket states with regular
+  # expressions; the agent uses them to route the ticket and as hints for the
+  # investigation.
+  module TicketExtractor
     PLACEOS_ID   = /\b(mod|sys|zone|driver)-(?=[A-Za-z0-9~_-]*[0-9A-Z])[A-Za-z0-9~_-]{3,}/
     URL_HOST     = /https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/i
     PLACEOS_HOST = /\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:placeos\.run|placeos\.com|aca\.im))\b/i
@@ -145,114 +117,6 @@ module AISupportAgent
       "dev"        => /\b(?:dev|development|non-?prod)\b/i,
       "production" => /\b(?:prod|production)\b/i,
     }
-
-    SYSTEM_PROMPT = <<-PROMPT
-      You read support tickets for PlaceOS, a smart building platform. In PlaceOS a "system" is a room or space
-      (Backoffice shows them as systems), a "module" is a running instance of a "driver" (an integration or device
-      control such as Azure AD user sync, Floorsense desk sync, a Samsung display, an Exchange calendar), a "zone"
-      is an organisation, building, level or area, and the platform runs as services and pods (core, rest-api,
-      staff-api, search-ingest, triggers). Extract what the ticket names so an operator can look it up.
-      Respond only with a JSON object with exactly these keys:
-      "summary": one plain sentence saying what is wrong.
-      "category": one of module, device, platform, calendar, auth, user, booking, request, commercial, unknown.
-      "environment": one of production, ppe, uat, staging, dev, unknown.
-      "systems": array of room or system names mentioned, as written.
-      "modules": array of module, driver, integration or device names mentioned, as written.
-      "locations": array of building, level or floor names mentioned.
-      "errors": array of error messages or symptoms quoted from the ticket, each under 200 characters.
-      "hosts": array of PlaceOS hostnames mentioned.
-      "urgency": one of low, medium, high, critical.
-      "evidence_requests": array of short questions a support engineer would ask the reporter before investigating.
-      PROMPT
-
-    def self.from_environment : TicketExtractor
-      return disabled unless api_key = OPENAI_API_KEY
-
-      config = if api_base = OPENAI_API_BASE
-                 ::OpenAI::Client::Config.azure(api_key: api_key, api_base: api_base)
-               else
-                 ::OpenAI::Client::Config.default(api_key: api_key)
-               end
-      new(::OpenAI::Client.new(config), TICKET_EXTRACTION_MODEL)
-    end
-
-    def self.disabled : TicketExtractor
-      new
-    end
-
-    def self.fake(extraction : TicketExtraction) : TicketExtractor
-      new(fake_response: extraction)
-    end
-
-    def initialize(
-      @client : ::OpenAI::Client? = nil,
-      @model : String = TICKET_EXTRACTION_MODEL,
-      @fake_response : TicketExtraction? = nil,
-    )
-    end
-
-    def ai_enabled? : Bool
-      !!@client || !!@fake_response
-    end
-
-    def extract(ticket : SupportTicket) : TicketExtraction
-      base = TicketExtractor.deterministic(ticket)
-      if fake = @fake_response
-        return base.merge(fake, "deterministic+ai")
-      end
-      return base unless client = @client
-
-      if ai = ask_model(client, ticket)
-        base.merge(ai, "deterministic+ai")
-      else
-        base
-      end
-    end
-
-    # @returns the model's extraction, nil when the request or the reply is unusable. Never raises.
-    private def ask_model(client : ::OpenAI::Client, ticket : SupportTicket) : TicketExtraction?
-      request = ::OpenAI::ChatCompletionRequest.new(
-        model: @model,
-        temperature: 0.0,
-        max_tokens: 700,
-        messages: [
-          ::OpenAI::ChatMessage.new(role: :system, content: SYSTEM_PROMPT),
-          ::OpenAI::ChatMessage.new(role: :user, content: prompt_for(ticket)),
-        ]
-      )
-      request.response_format = ::OpenAI::ResponseFormat.new(::OpenAI::ResponseFormat::FormatType::JsonObject)
-      response = chat_completion(client, request)
-      content = response.choices.first?.try(&.message.content).presence
-      return unless content
-
-      TicketExtractor.parse(content)
-    rescue error
-      AISupportAgent::Log.warn(exception: error) { "ticket extraction by the model failed; keeping the deterministic extraction" }
-      nil
-    end
-
-    # Reads a model reply. Missing or oddly typed keys are ignored.
-    def self.parse(content : String) : TicketExtraction
-      text = content.strip
-      text = text.lchop("```json").lchop("```").rchop("```").strip if text.starts_with?("```")
-      reply = JSON.parse(text).as_h? || raise ArgumentError.new("the reply is not a JSON object")
-
-      category = string(reply["category"]?).try(&.downcase)
-      environment = string(reply["environment"]?).try(&.downcase)
-      TicketExtraction.new(
-        summary: string(reply["summary"]?),
-        category: category.try { |value| TicketExtraction::CATEGORIES.includes?(value) ? value : nil } || "unknown",
-        environment: environment == "unknown" ? nil : environment,
-        hosts: strings(reply["hosts"]?),
-        systems: strings(reply["systems"]?),
-        modules: strings(reply["modules"]?),
-        locations: strings(reply["locations"]?),
-        errors: strings(reply["errors"]?).map { |value| value[0, 200] },
-        urgency: string(reply["urgency"]?).try(&.downcase),
-        evidence_requests: strings(reply["evidence_requests"]?),
-        method: "ai"
-      )
-    end
 
     def self.deterministic(ticket : SupportTicket) : TicketExtraction
       text = ticket.text
@@ -331,29 +195,6 @@ module AISupportAgent
 
     private def self.clean_list(values : Array(String), limit : Int32) : Array(String)
       values.map(&.strip).reject(&.empty?).uniq { |value| value.downcase }.first(limit)
-    end
-
-    private def self.string(value : JSON::Any?) : String?
-      value.try(&.as_s?).try(&.strip.presence)
-    end
-
-    private def self.strings(value : JSON::Any?) : Array(String)
-      case raw = value.try(&.raw)
-      when Array(JSON::Any) then raw.compact_map { |item| string(item) }
-      when String           then [raw.strip].reject(&.empty?)
-      else                       [] of String
-      end
-    end
-
-    private def prompt_for(ticket : SupportTicket) : String
-      {
-        reference:    ticket.reference,
-        organisation: ticket.organisation,
-        priority:     ticket.priority,
-        request_type: ticket.request_type,
-        attachments:  ticket.attachments.map(&.filename),
-        text:         ticket.text[0, 6000],
-      }.to_json
     end
   end
 end

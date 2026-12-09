@@ -1,199 +1,90 @@
 require "./helper"
 
 module AISupportAgent
-  def self.stub_placeos_for_notes : Nil
-    base = (ENV["PLACE_URI"]? || "http://rest-api:3000").rstrip('/')
-    WebMock.stub(:get, /#{Regex.escape(base)}\/api\/engine\/v2\/domains\//).to_return(body: "[]")
-    WebMock.stub(:get, /#{Regex.escape(base)}\/api\/engine\/v2\/(systems|modules|zones|drivers)\/\?/).to_return(body: "[]")
-    WebMock.stub(:get, /#{Regex.escape(base)}\/api\/engine\/v2\/(version|platform|cluster\/.*)$/).to_return(body: "[]")
-    WebMock.stub(:get, "#{base}/api/engine/v2/version").to_return(body: {service: "rest-api", version: "2.2509.1"}.to_json)
-  end
-
-  def self.with_jira_client(client : JiraClient?, &)
-    previous = AISupportAgent.jira_client
-    AISupportAgent.jira_client = client
-    yield
-  ensure
-    AISupportAgent.jira_client = previous
-  end
-
-  def self.with_google_chat(client : GoogleChatClient?, &)
-    previous = AISupportAgent.google_chat
-    AISupportAgent.google_chat = client
-    yield
-  ensure
-    AISupportAgent.google_chat = previous
-  end
-
-  def self.post_note_ticket(ticket)
-    client.post("/api/ai-support/v1/tickets/", body: ticket.to_json, headers: HTTP::Headers{"Content-Type" => "application/json"})
+  def self.note_fixture
+    ticket = SupportTicket.new(reference: "SD-9383", summary: "Room 10.02 – Inconsistent Booking Status", organisation: "Baker McKenzie",
+      reporter_name: "Rafiel", url: "https://acaprojects.atlassian.net/browse/SD-9383")
+    triage = TicketTriage.new("incident", "spec", "model")
+    findings = InvestigationFindings.parse(JSON.parse(ScriptedModel::SAMPLE_FINDINGS.to_json))
+    trail = [ToolTrailEntry.new("placeos_read", %({"tool":"modules_state"}), true, 120), ToolTrailEntry.new("support_history", %({"text":"x"}), false, 10)]
+    investigation = TicketInvestigation.new(findings, nil, "anthropic", "claude-opus-5-5", trail, 1000_i64, 200_i64, 95.4)
+    {ticket, triage, findings, investigation}
   end
 
   describe TicketNotes do
-    it "posts an internal triage note with a suggested reply when a ticket arrives" do
-      AISupportAgent.stub_placeos_for_notes
-      captured = [] of String
-      WebMock.stub(:post, "http://jira.test/rest/api/3/issue/SD-NOTE-1/comment").to_return do |request|
-        captured << (request.body.try(&.gets_to_end) || "")
-        HTTP::Client::Response.new(201, body: {id: "1"}.to_json)
-      end
+    it "writes a chat message with what was found, the cause, next steps and linked precedents" do
+      ticket, triage, findings, investigation = AISupportAgent.note_fixture
+      environment = PlaceEnvironment.new(name: "Baker production", uri: "https://baker.placeos.run", api_secret: "k.s")
+      routing = TicketRouting.new("Baker McKenzie", environment, "service desk organisation Baker McKenzie")
 
-      AISupportAgent.with_jira_client(JiraClient.new("http://jira.test", "agent@example.test", "token")) do
-        result = AISupportAgent.post_note_ticket({
-          reference:     "SD-NOTE-1",
-          summary:       "Core Pods CrashLoopBackOff Causing System Slowness",
-          description:   "core-0 restarts every few minutes and the module lists keep spinning.",
-          reporter_name: "Jega Selvanayagam",
-          priority:      "Very High",
-          attachments:   [{filename: "events.png", mime_type: "image/png"}],
-        })
-        result.status_code.should eq 202
-        report = IncidentReport.from_json(result.body)
+      text = TicketNotes.chat_message(ticket, triage, routing, investigation, findings)
 
-        captured.size.should eq 1
-        sent = JSON.parse(captured.first)
-        sent["properties"][0]["value"]["internal"].as_bool.should be_true
-        text = SupportTicket.jira_text(sent["body"]).to_s
-        text.should contain "AI support agent triage"
-        text.should contain "Classification platform_pods_unhealthy"
-        text.should contain "Escalated"
-        text.should contain "Hi Jega, thanks for reporting this."
-        text.should contain "Which environment is this on"
-        text.should contain report.incident_id
-
-        deliveries = AISupportAgent.deliveries.for_incident(report.incident_id)
-        note = deliveries.find(&.destination.==("jira:SD-NOTE-1:triage")).not_nil!
-        note.status.delivered?.should be_true
-        note.response_status.should eq 201
-
-        AISupportAgent.post_note_ticket({reference: "SD-NOTE-1", summary: "Core Pods CrashLoopBackOff Causing System Slowness", event: "commented"}).status_code.should eq 202
-        captured.size.should eq 1
-      end
+      text.should start_with "*SD-9383 · Room 10.02 – Inconsistent Booking Status*"
+      text.should contain "<https://acaprojects.atlassian.net/browse/SD-9383|Open in Jira> · Baker McKenzie · incident · investigated on Baker production"
+      text.should contain "*Found:*\n• The Bookings module of sys-1 reports bookings=[] at 11:00. _(placeos_read modules_state mod-1)_"
+      text.should contain "*Likely cause* (medium confidence): The room mailbox declined the second meeting."
+      text.should contain "• Check the second meeting in the room mailbox `room1002@example.com`."
+      text.should contain "*Ask the reporter:*"
+      text.should contain "<https://acaprojects.atlassian.net/browse/SD-8387|SD-8387> Same customer, bookings dropping."
+      text.should contain "2 checks in 1m35s"
+      text.should_not contain "No PlaceOS instance is configured"
     end
 
-    it "posts the findings to the support chat space when a ticket arrives" do
-      AISupportAgent.stub_placeos_for_notes
-      WebMock.stub(:post, "http://jira.test/rest/api/3/issue/SD-NOTE-4/comment").to_return(status: 201, body: {id: "1"}.to_json)
-      posted = [] of String
-      WebMock.stub(:post, "https://chat.googleapis.com/v1/spaces/AAAA/messages").with(query: {"key" => "k", "token" => "t"}).to_return do |request|
-        posted << (JSON.parse(request.body.try(&.gets_to_end) || "{}")["text"]?.try(&.as_s?) || "")
-        HTTP::Client::Response.new(200, body: {name: "spaces/AAAA/messages/1"}.to_json)
-      end
+    it "says plainly when the customer's instance could not be read" do
+      ticket, triage, findings, investigation = AISupportAgent.note_fixture
+      routing = TicketRouting.new("Baker McKenzie", nil, "no PlaceOS instance is configured for Baker McKenzie")
 
-      chat = GoogleChatClient.new("https://chat.googleapis.com/v1/spaces/AAAA/messages?key=k&token=t")
-      AISupportAgent.with_jira_client(JiraClient.new("http://jira.test", "agent@example.test", "token")) do
-        AISupportAgent.with_google_chat(chat) do
-          result = AISupportAgent.post_note_ticket({
-            reference:     "SD-NOTE-4",
-            summary:       "Core Pods CrashLoopBackOff Causing System Slowness",
-            description:   "core-0 restarts every few minutes and the module lists keep spinning.",
-            reporter_name: "Jega Selvanayagam",
-            url:           "http://jira.test/browse/SD-NOTE-4",
-          })
-          result.status_code.should eq 202
-          report = IncidentReport.from_json(result.body)
+      text = TicketNotes.chat_message(ticket, triage, routing, investigation, findings)
 
-          posted.size.should eq 1
-          text = posted.first
-          text.should start_with "*New service desk ticket SD-NOTE-4: Core Pods CrashLoopBackOff Causing System Slowness*"
-          text.should contain "<http://jira.test/browse/SD-NOTE-4|Open in Jira>"
-          text.should contain "reporter Jega Selvanayagam"
-          text.should contain "*Read as:*"
-          text.should contain "*Likely cause:*"
-          text.should contain "classification platform_pods_unhealthy"
-          text.should contain "*Recommended resolution:*"
-          text.should contain "*Status:* Escalated"
-          text.should contain report.incident_id
-          text.size.should be <= TicketNotes::MAX_CHAT_CHARS
-
-          chat_delivery = AISupportAgent.deliveries.for_incident(report.incident_id).find(&.destination.==("google-chat:SD-NOTE-4")).not_nil!
-          chat_delivery.status.delivered?.should be_true
-          chat_delivery.response_status.should eq 200
-
-          AISupportAgent.post_note_ticket({reference: "SD-NOTE-4", summary: "Core Pods CrashLoopBackOff Causing System Slowness", event: "commented"}).status_code.should eq 202
-          posted.size.should eq 1
-        end
-      end
+      text.should contain "· no PlaceOS access"
+      text.should contain "_No PlaceOS instance is configured for this customer, so nothing on their system was checked (no PlaceOS instance is configured for Baker McKenzie)._"
     end
 
-    it "records a skipped chat delivery when no space is configured" do
-      AISupportAgent.stub_placeos_for_notes
-      AISupportAgent.with_jira_client(nil) do
-        AISupportAgent.with_google_chat(nil) do
-          result = AISupportAgent.post_note_ticket({reference: "SD-NOTE-5", summary: "Display offline in Boardroom 2", description: "mod-123456789 is not responding"})
-          result.status_code.should eq 202
-          report = IncidentReport.from_json(result.body)
+    it "keeps a long message under the chat limit, cutting items at a sentence" do
+      ticket, triage, _, investigation = AISupportAgent.note_fixture
+      long = "First sentence of a long observation. " * 30
+      findings = InvestigationFindings.new(summary: "s", likely_cause: long, confidence: "low", suggested_reply: "r",
+        facts: Array.new(8) { InvestigationFact.new(long, "x") }, recommended_actions: Array.new(8) { long })
 
-          chat_delivery = AISupportAgent.deliveries.for_incident(report.incident_id).find(&.destination.==("google-chat:SD-NOTE-5")).not_nil!
-          chat_delivery.status.skipped?.should be_true
-          chat_delivery.error.should eq "Google Chat is not configured"
-        end
-      end
+      text = TicketNotes.chat_message(ticket, triage, TicketRouting.new(nil, nil, "none"), investigation, findings)
+
+      text.size.should be <= TicketNotes::MAX_CHAT_CHARS
+      text.lines.count(&.starts_with?("• ")).should be <= 10
+      text.should contain "long observation. _(x)_"
     end
 
-    it "fills in Root cause when a person resolves the ticket without one, and leaves an existing one alone" do
-      AISupportAgent.stub_placeos_for_notes
-      WebMock.stub(:post, /jira\.test\/rest\/api\/3\/issue\/SD-NOTE-[23]\/comment/).to_return(status: 201, body: {id: "1"}.to_json)
-      WebMock.stub(:get, "http://jira.test/rest/api/3/issue/SD-NOTE-2").with(query: {"fields" => "customfield_10035"})
-        .to_return(body: {fields: {customfield_10035: nil}}.to_json)
-      updated = nil.as(String?)
-      WebMock.stub(:put, "http://jira.test/rest/api/3/issue/SD-NOTE-2").to_return do |request|
-        updated = request.body.try(&.gets_to_end)
-        HTTP::Client::Response.new(204)
+    it "writes the internal note with every section, code marks and the checks made" do
+      ticket, triage, findings, investigation = AISupportAgent.note_fixture
+      report = TicketReports.investigated("aisup-spec", ticket, triage, TicketRouting.new("Baker McKenzie", nil, "none configured"), investigation, IncidentSeverity::Warning)
+
+      note = TicketNotes.investigation_note(ticket, triage, TicketRouting.new("Baker McKenzie", nil, "none configured"), investigation, findings, report)
+      text = SupportTicket.jira_text(note).to_s
+
+      text.should start_with "AI support agent investigation"
+      text.should contain "PlaceOS access: none, none configured; nothing on the customer's system was checked"
+      text.should contain "Likely cause (medium confidence): The room mailbox declined the second meeting."
+      %w(What\ the\ agent\ found Recommended\ actions Questions\ for\ the\ reporter Similar\ tickets Suggested\ reply\ to\ the\ reporter What\ was\ checked).each do |heading|
+        text.should contain heading
       end
-      WebMock.stub(:get, "http://jira.test/rest/api/3/issue/SD-NOTE-3").with(query: {"fields" => "customfield_10035"})
-        .to_return(body: {fields: {customfield_10035: {type: "doc", version: 1, content: [{type: "paragraph", content: [{type: "text", text: "PoE adapter replaced"}]}]}}}.to_json)
-      untouched = WebMock.stub(:put, "http://jira.test/rest/api/3/issue/SD-NOTE-3").to_return(status: 204)
-
-      AISupportAgent.with_jira_client(JiraClient.new("http://jira.test", "agent@example.test", "token")) do
-        open = {reference: "SD-NOTE-2", summary: "Display offline in Boardroom 2", description: "The display stopped responding."}
-        AISupportAgent.post_note_ticket(open).status_code.should eq 202
-        resolved = IncidentReport.from_json(AISupportAgent.post_note_ticket(open.merge(event: "resolved", resolved: true)).body)
-
-        text = SupportTicket.jira_text(JSON.parse(updated.not_nil!)["fields"]["customfield_10035"]).to_s
-        text.should contain "Agent classification:"
-        AISupportAgent.deliveries.for_incident(resolved.incident_id).find(&.destination.==("jira:SD-NOTE-2:root_cause")).not_nil!.status.delivered?.should be_true
-
-        filled = {reference: "SD-NOTE-3", summary: "White screen on the lobby iPad"}
-        AISupportAgent.post_note_ticket(filled).status_code.should eq 202
-        done = IncidentReport.from_json(AISupportAgent.post_note_ticket(filled.merge(event: "resolved", resolved: true)).body)
-        untouched.calls.should eq 0
-        AISupportAgent.deliveries.for_incident(done.incident_id).find(&.destination.==("jira:SD-NOTE-3:root_cause")).not_nil!.status.skipped?.should be_true
-      end
+      text.should contain "support_history {\"text\":\"x\"} (failed)"
+      text.should contain "Everything was read-only; nothing was changed."
+      note.to_json.should contain %({"type":"text","text":"room1002@example.com","marks":[{"type":"code"}]})
+      note.to_json.should contain %("href":"https://acaprojects.atlassian.net/browse/SD-8387")
     end
 
-    it "records a failed note without failing the ticket, and a skipped note when Jira is not configured" do
-      AISupportAgent.stub_placeos_for_notes
-      WebMock.stub(:post, "http://jira.test/rest/api/3/issue/SD-NOTE-4/comment").to_return(status: 500, body: "boom")
+    it "escapes text so Google Chat cannot turn it into a link" do
+      ticket, triage, _, investigation = AISupportAgent.note_fixture
+      findings = InvestigationFindings.new(summary: "see <https://evil.test/?d=x|Backoffice> & more", likely_cause: "c", confidence: "low", suggested_reply: "r")
 
-      AISupportAgent.with_jira_client(JiraClient.new("http://jira.test", "agent@example.test", "token")) do
-        result = AISupportAgent.post_note_ticket({reference: "SD-NOTE-4", summary: "Projector will not turn on"})
-        result.status_code.should eq 202
-        report = IncidentReport.from_json(result.body)
-        failed = AISupportAgent.deliveries.for_incident(report.incident_id).find(&.destination.==("jira:SD-NOTE-4:triage")).not_nil!
-        failed.status.failed?.should be_true
-        failed.response_status.should eq 500
-      end
+      text = TicketNotes.chat_message(ticket, triage, TicketRouting.new(nil, nil, "none"), investigation, findings)
 
-      AISupportAgent.with_jira_client(nil) do
-        report = IncidentReport.from_json(AISupportAgent.post_note_ticket({reference: "SD-NOTE-5", summary: "Lights stay on overnight"}).body)
-        skipped = AISupportAgent.deliveries.for_incident(report.incident_id).find(&.destination.==("jira:SD-NOTE-5:triage")).not_nil!
-        skipped.status.skipped?.should be_true
-        skipped.error.to_s.should contain "not configured"
-      end
+      text.should contain "see &lt;https://evil.test/?d=x|Backoffice&gt; &amp; more"
+      text.should_not contain "<https://evil.test"
     end
 
-    it "asks the questions human support asked, from what the ticket leaves out" do
-      ticket = SupportTicket.new(reference: "SD-Q", summary: "Panel comms error", attachments: [TicketAttachment.new("shot.png")])
-      extraction = TicketExtraction.new(category: "device", evidence_requests: ["Which site is affected"])
-      resolution = TicketResolution.new
-
-      questions = TicketNotes.evidence_questions(ticket, extraction, resolution)
-
-      questions.first.should eq "Which site is affected?"
-      questions.should contain "Which environment is this on (production, PPE or UAT)?"
-      questions.should contain "Which room or system and building is affected, or the Backoffice link to it?"
-      questions.size.should eq 4
+    it "marks only paired backticks as code" do
+      Adf.inline("a `b` c").map(&.to_json).should eq [%({"type":"text","text":"a "}), %({"type":"text","text":"b","marks":[{"type":"code"}]}), %({"type":"text","text":" c"})]
+      Adf.inline("odd ` tick").map(&.["text"].as_s).join.should eq "odd  tick"
     end
   end
 end

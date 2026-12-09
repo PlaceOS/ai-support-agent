@@ -103,5 +103,28 @@ module AISupportAgent
     it "rejects a ticket with a blank summary" do
       expect_raises(ArgumentError) { SupportTicket.from_json({reference: "SD-1", summary: " "}.to_json) }
     end
+
+    it "keeps attachment ids, leaves out the agent's own notes and can show a ticket as it was raised" do
+      body = {issue: {key: "SD-77", fields: {
+        summary:    "Panel blank",
+        status:     {name: "Waiting for support", statusCategory: {key: "indeterminate"}},
+        attachment: [{id: "10041", filename: "panel.png", mimeType: "image/png", size: 2048}, {id: 10042, filename: "log.txt", mimeType: "text/plain"}],
+        comment:    {comments: [
+          {author: {displayName: "ai-agent"}, body: "AI support agent triage\nRead as: something", jsdPublic: false},
+          {author: {displayName: "Kester"}, body: "Can you send a photo?", jsdPublic: true},
+        ]},
+      }}}
+
+      ticket = SupportTicket.from_jira(body.to_json)
+
+      ticket.attachments.map(&.id).should eq ["10041", "10042"]
+      ticket.attachments.map(&.image?).should eq [true, false]
+      ticket.comments.map(&.body).should eq ["Can you send a photo?"]
+      raised = ticket.as_created
+      raised.comments.should be_empty
+      raised.resolved?.should be_false
+      raised.attachments.size.should eq 2
+      raised.event.should eq "created"
+    end
   end
 end
