@@ -14,21 +14,77 @@ module AISupportAgent
     end
 
     def paragraph(text : String) : Nil
-      @content << JSON.parse({type: "paragraph", content: [{type: "text", text: text}]}.to_json)
+      @content << JSON.parse({type: "paragraph", content: Adf.inline(text)}.to_json)
     end
 
     # a paragraph that starts with a bold label
     def labelled(label : String, text : String) : Nil
-      @content << JSON.parse({
-        type:    "paragraph",
-        content: [{type: "text", text: label, marks: [{type: "strong"}]}, {type: "text", text: " " + text}],
-      }.to_json)
+      content = [JSON.parse({type: "text", text: label, marks: [{type: "strong"}]}.to_json)] + Adf.inline(" " + text)
+      @content << JSON.parse({type: "paragraph", content: content}.to_json)
     end
 
     def bullets(items : Array(String)) : Nil
       return if items.empty?
-      list = items.map { |item| {type: "listItem", content: [{type: "paragraph", content: [{type: "text", text: item}]}]} }
+      list = items.map { |item| {type: "listItem", content: [{type: "paragraph", content: Adf.inline(item)}]} }
       @content << JSON.parse({type: "bulletList", content: list}.to_json)
+    end
+
+    # Text nodes for `text`, with `backticked` spans marked as code.
+    def self.inline(text : String) : Array(JSON::Any)
+      nodes = [] of JSON::Any
+      text.split('`').each_with_index do |part, index|
+        next if part.empty?
+        code = index.odd? && index < text.count('`')
+        node = code ? {type: "text", text: part, marks: [{type: "code"}]} : {type: "text", text: part, marks: [] of NamedTuple(type: String)}
+        parsed = JSON.parse(node.to_json).as_h
+        parsed.delete("marks") unless code
+        nodes << JSON::Any.new(parsed)
+      end
+      nodes.empty? ? [JSON.parse({type: "text", text: " "}.to_json)] : nodes
+    end
+
+    # bullets that start with a linked label, e.g. a ticket reference
+    def linked_bullets(items : Array({String, String?, String})) : Nil
+      return if items.empty?
+      list = JSON.build do |json|
+        json.object do
+          json.field "type", "bulletList"
+          json.field "content" do
+            json.array do
+              items.each do |label, url, text|
+                json.object do
+                  json.field "type", "listItem"
+                  json.field "content" do
+                    json.array do
+                      json.object do
+                        json.field "type", "paragraph"
+                        json.field "content" do
+                          json.array do
+                            json.object do
+                              json.field "type", "text"
+                              json.field "text", label
+                              if href = url
+                                json.field "marks" { json.array { json.object { json.field "type", "link"; json.field "attrs" { json.object { json.field "href", href } } } } }
+                              end
+                            end
+                            unless text.empty?
+                              json.object do
+                                json.field "type", "text"
+                                json.field "text", " #{text}"
+                              end
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      @content << JSON.parse(list)
     end
 
     def to_json_any : JSON::Any
@@ -36,31 +92,29 @@ module AISupportAgent
     end
   end
 
-  # Writes what the agent found back to the service desk ticket: an internal
-  # triage note with a suggested reply when a ticket arrives, and the Root cause
-  # field when a person resolves the ticket without filling it in. The same
-  # findings go to the support chat space as a short message. Never raises;
-  # every attempt leaves a delivery record on the incident.
+  # Writes what the agent found back to the service desk: an internal note on
+  # the ticket with the investigation and a suggested reply, a short message
+  # in the support chat space, and the Root cause field when a person resolves
+  # the ticket without filling it in. Never raises; every attempt leaves a
+  # delivery record on the incident.
   module TicketNotes
     extend self
 
-    MAX_EVIDENCE   =    8
-    MAX_QUESTIONS  =    4
-    MAX_FACT_CHARS =  300
     MAX_CHAT_CHARS = 3900
+    MAX_ITEM_CHARS =  400
+    MAX_TRAIL      =   40
 
-    def triage(ticket : SupportTicket, extraction : TicketExtraction, resolution : TicketResolution, report : IncidentReport) : ReportDeliveryRecord
-      deliver(report, "jira:#{ticket.reference}:triage") do |client|
-        client.add_comment(ticket.reference, triage_note(ticket, extraction, resolution, report), internal: true)
+    def post_note(ticket : SupportTicket, report : IncidentReport, note : JSON::Any) : ReportDeliveryRecord
+      deliver(report, "jira:#{ticket.reference}:investigation") do |client|
+        client.add_comment(ticket.reference, note, internal: true)
         201
       end
     end
 
-    # Posts the chat message for a new ticket to the support space.
-    def announce(ticket : SupportTicket, extraction : TicketExtraction, resolution : TicketResolution, report : IncidentReport) : ReportDeliveryRecord
+    def post_chat(ticket : SupportTicket, report : IncidentReport, text : String) : ReportDeliveryRecord
       chat = AISupportAgent.google_chat
       attempt(report, "google-chat:#{ticket.reference}", "nothing to send", chat ? nil : "Google Chat is not configured") do
-        chat.not_nil!.post(chat_message(ticket, extraction, resolution, report))
+        chat.not_nil!.post(text)
       end
     end
 
@@ -77,177 +131,130 @@ module AISupportAgent
       end
     end
 
-    # The internal note: what was read, what matched, what the evidence says, and a reply a person can send.
-    def triage_note(ticket : SupportTicket, extraction : TicketExtraction, resolution : TicketResolution, report : IncidentReport) : JSON::Any
+    # The internal note: what was asked, what the agent checked and found, the likely cause, what to do and a reply.
+    def investigation_note(ticket : SupportTicket, triage : TicketTriage, routing : TicketRouting, investigation : TicketInvestigation,
+                           findings : InvestigationFindings, report : IncidentReport) : JSON::Any
       Adf.doc do |adf|
-        adf.heading("AI support agent triage", 3)
-        adf.labelled("Read as:", extraction.summary || ticket.summary)
-        adf.bullets([
-          "Category #{extraction.category}; environment #{extraction.environment || "not stated"}; urgency #{extraction.urgency || "medium"}",
-          match_line(resolution, report),
-          "Classification #{report.classification} at confidence #{report.confidence.round(2)}; incident #{report.incident_id}",
-          status_line(report),
-        ])
-
-        facts = facts(report)
-        unless facts.empty?
-          adf.heading("Evidence", 4)
-          adf.bullets(facts)
+        adf.heading("AI support agent investigation", 3)
+        adf.labelled("Ticket:", "#{findings.summary} (#{kind_label(triage.kind)})")
+        adf.labelled("PlaceOS access:", access_line(routing))
+        adf.labelled("Likely cause (#{findings.confidence} confidence):", findings.likely_cause)
+        if findings.needs_engineering?
+          adf.paragraph("The evidence points to a product defect that needs an engineering fix.")
         end
 
-        steps = report.next_steps.first(5)
-        proposal = report.remediation_proposal
-        steps << "Proposed, approval required: #{proposal.action} (risk #{proposal.risk_level})" if proposal
-        unless steps.empty?
-          adf.heading("Next steps", 4)
-          adf.bullets(steps)
+        unless findings.facts.empty?
+          adf.heading("What the agent found", 4)
+          adf.bullets(findings.facts.map { |fact| "#{fact.observation} (#{fact.source})" })
+        end
+        unless findings.recommended_actions.empty?
+          adf.heading("Recommended actions", 4)
+          adf.bullets(findings.recommended_actions)
+        end
+        unless findings.questions_for_reporter.empty?
+          adf.heading("Questions for the reporter", 4)
+          adf.bullets(findings.questions_for_reporter)
+        end
+        unless findings.related_tickets.empty?
+          adf.heading("Similar tickets", 4)
+          adf.linked_bullets(findings.related_tickets.map { |related| {related.reference, browse_url(ticket, related.reference), related.relevance} })
+        end
+        if reply = findings.suggested_reply.presence
+          adf.heading("Suggested reply to the reporter", 4)
+          adf.paragraph(reply)
         end
 
-        adf.heading("Suggested reply to the reporter", 4)
-        adf.paragraph(suggested_reply(ticket, extraction, resolution, report))
-        adf.paragraph("Internal note from the agent. Nothing on the system was changed.")
+        unless investigation.trail.empty?
+          adf.heading("What was checked", 4)
+          lines = investigation.trail.first(MAX_TRAIL).map { |entry| "#{entry.tool} #{entry.arguments}#{entry.ok ? "" : " (failed)"}" }
+          lines << "and #{investigation.trail.size - MAX_TRAIL} more" if investigation.trail.size > MAX_TRAIL
+          adf.bullets(lines)
+        end
+        adf.paragraph("Internal note from the agent (#{investigation.model}, #{investigation.trail.size} checks in #{duration(investigation.seconds)}, incident #{report.incident_id}). Everything was read-only; nothing was changed.")
       end
     end
 
-    # The chat message for a new ticket: what was read, what matched, the likely cause and the recommended resolution.
+    # The chat message: the ticket, what the agent found, the likely cause and what to do.
     # Google Chat text formatting: *bold*, _italic_, <url|label>.
-    def chat_message(ticket : SupportTicket, extraction : TicketExtraction, resolution : TicketResolution, report : IncidentReport) : String
-      lines = ["*New service desk ticket #{ticket.reference}: #{ticket.summary}*"]
+    def chat_message(ticket : SupportTicket, triage : TicketTriage, routing : TicketRouting, investigation : TicketInvestigation,
+                     findings : InvestigationFindings) : String
+      lines = ["*#{ticket.reference} · #{chat_text(ticket.summary)}*"]
       meta = [] of String
       meta << "<#{ticket.url}|Open in Jira>" if ticket.url
-      meta << "reporter #{ticket.reporter_name}" if ticket.reporter_name
-      meta << "category #{extraction.category}"
-      meta << "environment #{extraction.environment || "not stated"}"
-      meta << "urgency #{extraction.urgency || "medium"}"
+      meta << chat_text(routing.customer || ticket.reporter_name || "customer unknown")
+      meta << kind_label(triage.kind)
+      meta << (routing.access? ? "investigated on #{routing.environment}" : "no PlaceOS access")
       lines << meta.join(" · ")
       lines << ""
-      lines << "*Read as:* #{extraction.summary || ticket.summary}"
-      lines << "*Match:* #{match_line(resolution, report)}"
-      lines << "*Likely cause:* #{likely_cause(report)} (classification #{report.classification}, confidence #{report.confidence.round(2)})"
-      facts = facts(report).first(5)
-      unless facts.empty?
-        lines << "*Evidence:*"
-        facts.each { |fact| lines << "• #{fact}" }
+      lines << "*Ticket:* #{clip(findings.summary)}"
+      unless findings.facts.empty?
+        lines << "*Found:*"
+        findings.facts.first(5).each { |fact| lines << "• #{clip(fact.observation, 300)} _(#{clip(fact.source, 70)})_" }
       end
-      steps = report.next_steps.first(5)
-      proposal = report.remediation_proposal
-      steps << "Proposed, approval required: #{proposal.action} (risk #{proposal.risk_level})" if proposal
-      unless steps.empty?
-        lines << "*Recommended resolution:*"
-        steps.each { |step| lines << "• #{step}" }
+      lines << "*Likely cause* (#{findings.confidence} confidence): #{clip(findings.likely_cause, 600)}"
+      unless findings.recommended_actions.empty?
+        lines << "*Next steps:*"
+        findings.recommended_actions.first(5).each { |action| lines << "• #{clip(action, 300)}" }
       end
-      lines << "*Status:* #{status_line(report)}"
-      lines << "_Incident #{report.incident_id}. The full note is on the ticket. Nothing on the system was changed._"
+      unless findings.questions_for_reporter.empty?
+        lines << "*Ask the reporter:*"
+        findings.questions_for_reporter.first(3).each { |question| lines << "• #{clip(question)}" }
+      end
+      unless findings.related_tickets.empty?
+        related = findings.related_tickets.first(3).map do |ticket_ref|
+          url = browse_url(ticket, ticket_ref.reference)
+          label = url ? "<#{url}|#{ticket_ref.reference}>" : ticket_ref.reference
+          "#{label} #{clip(ticket_ref.relevance, 160)}"
+        end
+        lines << "*Similar tickets:* " + related.join("; ")
+      end
+      lines << "_No PlaceOS instance is configured for this customer, so nothing on their system was checked (#{chat_text(routing.reason)})._" unless routing.access?
+      lines << "_Read-only, nothing was changed. #{investigation.trail.size} checks in #{duration(investigation.seconds)}. Full note and a suggested reply are on the ticket._"
       text = lines.join("\n")
       text.size > MAX_CHAT_CHARS ? text[0, MAX_CHAT_CHARS - 1] + "…" : text
     end
 
-    # A public reply a person can send as is: acknowledgement, what was understood, and the questions a support engineer would ask.
-    def suggested_reply(ticket : SupportTicket, extraction : TicketExtraction, resolution : TicketResolution, report : IncidentReport) : String
-      name = ticket.reporter_name.try(&.split.first?).try(&.strip.presence)
-      greeting = name ? "Hi #{name}," : "Hi,"
-      understood = extraction.summary || ticket.summary
-      looking = if target = resolution.module_name || resolution.system_id
-                  " We are looking at #{target} now."
-                else
-                  ""
-                end
-      questions = evidence_questions(ticket, extraction, resolution)
-      ask = questions.empty? ? "" : " To narrow it down: " + questions.join(" ")
-      "#{greeting} thanks for reporting this. We read it as: #{understood.rstrip(".")}.#{looking}#{ask} We will update this ticket as we find more."
-    end
-
-    # The questions human support asked before investigating, chosen from what the ticket leaves out.
-    def evidence_questions(ticket : SupportTicket, extraction : TicketExtraction, resolution : TicketResolution) : Array(String)
-      questions = extraction.evidence_requests.first(3).map { |question| question.rstrip("?.") + "?" }
-      questions << "Which environment is this on (production, PPE or UAT)?" unless extraction.environment
-      unless resolution.resolved?
-        questions << "Which room or system and building is affected, or the Backoffice link to it?"
-      end
-      if !ticket.attachments.empty? && extraction.errors.empty?
-        questions << "Could you paste the error text rather than a screenshot, so we can search for it?"
-      end
-      case extraction.category
-      when "device"
-        questions << "Is the device reachable from the network (does it answer a ping or telnet on its control port)?"
-      when "auth"
-        questions << "Does the same user see the problem in a private browser window, and when did they last sign in successfully?"
-      end
-      questions.uniq { |question| question.downcase }.first(MAX_QUESTIONS)
-    end
-
     def root_cause_text(report : IncidentReport) : String
-      summary = report.ai_summary || report.decision.try(&.recommended_action) || report.summary
-      facts = facts(report).first(3)
-      text = "Agent classification: #{report.classification} (confidence #{report.confidence.round(2)}). #{summary.rstrip(".")}."
+      facts = report.evidence.select(&.source.==("investigation")).first(3).map(&.message)
+      cause = report.ai_summary || report.summary
+      text = "Agent's assessment when the ticket arrived: #{cause.rstrip(".")}."
       text += " Evidence: #{facts.join("; ")}." unless facts.empty?
       text
     end
 
-    # Short facts pulled from the evidence the tools returned.
-    def facts(report : IncidentReport) : Array(String)
-      facts = [] of String
-      report.evidence.each do |item|
-        data = item.data.try(&.as_h?)
-        next unless data
-        if missing = strings(data["missing_settings"]?)
-          facts << "Driver settings not set at any level: #{missing.join(", ")}" unless missing.empty?
-        end
-        if (compiled = data["compiled"]?) && compiled.as_bool? == false
-          output = data["compilation_output"]?.try(&.as_s?).try(&.lines.first?).try(&.strip)
-          facts << "Driver #{data["name"]?.try(&.as_s?) || data["driver_id"]?.try(&.as_s?)} is not compiled#{output ? ": #{output[0, 120]}" : ""}"
-        end
-        if data["index_stale"]?.try(&.as_bool?) == true
-          facts << "System #{data["name"]?.try(&.as_s?) || data["system_id"]?.try(&.as_s?)} exists by id but is missing from search or its zone listing"
-        end
-        if summary = data["summary"]?.try(&.as_h?)
-          stopped = summary["stopped"]?.try(&.as_i?)
-          errors = summary["runtime_errors"]?.try(&.as_i?)
-          total = summary["total"]?.try(&.as_i?)
-          facts << "#{total} modules in the system, #{stopped} stopped, #{errors} with runtime errors" if total && stopped && errors
-        end
-        if nodes = data["node_count"]?.try(&.as_i?)
-          facts << "#{nodes} core node(s) with #{data["total_modules_loaded"]?.try(&.as_i?) || 0} modules loaded"
-        end
-        if api = data["rest_api"]?.try(&.as_h?)
-          version = api["version"]?.try(&.as_s?)
-          facts << "Platform version #{version}" if version
-        end
-        if (logs = data["logs"]?) && (first = logs.as_a?.try(&.first?)).try(&.as_s?)
-          facts << "Last error: #{first.as_s[0, MAX_FACT_CHARS]}"
-        end
-      end
-      facts.uniq.first(MAX_EVIDENCE)
-    end
-
-    private def likely_cause(report : IncidentReport) : String
-      (report.ai_summary || report.decision.try(&.hypotheses.first?) || report.summary).rstrip(".")
-    end
-
-    private def match_line(resolution : TicketResolution, report : IncidentReport) : String
-      if report.module_id
-        "Matched module #{report.module_name || report.module_id} (#{report.module_id})#{report.system_id ? " in system #{report.system_id}" : ""} by #{resolution.method}"
-      elsif report.system_id
-        "Matched system #{report.system_id} by #{resolution.method}"
-      elsif resolution.ambiguous?
-        names = resolution.candidates.first(5).map { |candidate| "#{candidate.name || candidate.id} (#{candidate.kind})" }
-        "No single match; candidates: #{names.join(", ")}"
+    private def access_line(routing : TicketRouting) : String
+      if routing.access?
+        "read #{routing.environment} (#{routing.uri}), chosen because #{routing.reason}"
       else
-        "No PlaceOS record matched: #{resolution.notes.first? || "the ticket names nothing to look up"}"
+        "none, #{routing.reason}; nothing on the customer's system was checked"
       end
     end
 
-    private def status_line(report : IncidentReport) : String
-      if report.status.escalated?
-        queue = report.investigation_plan.try(&.escalation).try(&.owner_queue)
-        "Escalated#{queue ? " to #{queue}" : ""}: a person needs to pick this up"
-      else
-        "Diagnosed; report ready"
-      end
+    # Text from the ticket or the model, escaped so Google Chat shows it as written and never as a link.
+    def chat_text(text : String) : String
+      text.gsub('&', "&amp;").gsub('<', "&lt;").gsub('>', "&gt;")
     end
 
-    private def strings(value : JSON::Any?) : Array(String)?
-      value.try(&.as_a?).try(&.compact_map(&.as_s?))
+    private def kind_label(kind : String) : String
+      kind.tr("_", " ")
+    end
+
+    private def browse_url(ticket : SupportTicket, reference : String) : String?
+      return unless reference.matches?(/\A[A-Z][A-Z0-9]+-\d+\z/)
+      ticket.url.try { |url| url.sub(/\/browse\/.*\z/, "/browse/#{reference}") }
+    end
+
+    # the text on one line, cut at the last sentence end that fits when it is too long
+    private def clip(text : String, size : Int32 = MAX_ITEM_CHARS) : String
+      flat = chat_text(text).gsub(/\s+/, " ").strip
+      return flat if flat.size <= size
+      head = flat[0, size - 1]
+      stop = head.rindex(/[.;!?](?:\s|$)/)
+      stop && stop > size // 2 ? head[0, stop + 1] : head.rstrip + "…"
+    end
+
+    private def duration(seconds : Float64) : String
+      seconds < 90 ? "#{seconds.round.to_i}s" : "#{(seconds / 60).floor.to_i}m#{(seconds % 60).round.to_i.to_s.rjust(2, '0')}s"
     end
 
     # Runs the write against the configured Jira client and records the outcome on the incident.

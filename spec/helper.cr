@@ -4,6 +4,7 @@ require "action-controller/spec_helper"
 require "placeos-models/spec/generator"
 
 require "../src/config"
+require "./support/*"
 
 module AISupportAgent::SpecPlaceOS
   extend self
@@ -51,6 +52,8 @@ Spec.before_suite do
 
   AISupportAgent::SpecPlaceOS.configure_api_key
 end
+
+AISupportAgent::ModelHTTP.backoff = 1.millisecond
 
 Spec.before_each do
   WebMock.reset

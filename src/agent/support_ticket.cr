@@ -17,8 +17,14 @@ module AISupportAgent
     getter filename : String
     getter mime_type : String? = nil
     getter size : Int64? = nil
+    # the service desk's attachment id, used to download it
+    getter id : String? = nil
 
-    def initialize(@filename : String, @mime_type : String? = nil, @size : Int64? = nil)
+    def initialize(@filename : String, @mime_type : String? = nil, @size : Int64? = nil, @id : String? = nil)
+    end
+
+    def image? : Bool
+      !!mime_type.try(&.in?("image/png", "image/jpeg", "image/gif", "image/webp"))
     end
   end
 
@@ -30,6 +36,9 @@ module AISupportAgent
     include JSON::Serializable
 
     # how a quoted email tail or a service desk footer starts inside a description
+    # how the agent's own internal notes start; they are not evidence about the ticket
+    AGENT_NOTE = /\A\s*AI support agent (?:triage|investigation)\b/
+
     QUOTED_TAIL = /^\s*(?:From:\s|-{3,}\s*Original Message|Reply above this line|On .{6,80} wrote:|Sent from my )/m
 
     getter reference : String
@@ -103,6 +112,16 @@ module AISupportAgent
       )
     end
 
+    # The ticket as it was when it was raised: no comments, not resolved. Used to replay old tickets.
+    def as_created : SupportTicket
+      SupportTicket.new(
+        reference: reference, summary: summary, description: description, organisation: organisation,
+        reporter_email: reporter_email, reporter_name: reporter_name, priority: priority,
+        request_type: request_type, issue_type: issue_type, status: "Open", resolved: false,
+        url: url, created_at: created_at, attachments: attachments, event: "created"
+      )
+    end
+
     # Drops a quoted email tail and Jira wiki image and colour macros.
     def self.clean(text : String?) : String?
       return unless text
@@ -126,6 +145,7 @@ module AISupportAgent
       resolved = status_category == "done" || !fields["resolution"]?.try(&.raw).nil?
 
       comments = (fields["comment"]?.try(&.as_h?).try(&.["comments"]?).try(&.as_a?) || [] of JSON::Any).map { |comment| jira_comment(comment) }
+      comments.reject! { |comment| AGENT_NOTE.matches?(comment.body) }
       if comment = object["comment"]?.try(&.as_h?)
         parsed = jira_comment(JSON::Any.new(comment))
         comments << parsed unless comments.any? { |existing| existing.body == parsed.body && existing.author == parsed.author }
@@ -136,7 +156,8 @@ module AISupportAgent
         TicketAttachment.new(
           filename: data["filename"]?.try(&.as_s?) || "attachment",
           mime_type: data["mimeType"]?.try(&.as_s?),
-          size: data["size"]?.try(&.as_i64?)
+          size: data["size"]?.try(&.as_i64?),
+          id: data["id"]?.try { |value| value.as_s? || value.as_i64?.try(&.to_s) }
         )
       end
 

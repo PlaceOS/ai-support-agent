@@ -26,16 +26,28 @@ module AISupportAgent
 
     # a ticket already normalised by the caller
     @[AC::Route::POST("/", status_code: HTTP::Status::ACCEPTED)]
-    def create : IncidentReport
-      ticket = read { SupportTicket.from_json(request_body) }
-      AISupportAgent.ingest_ticket(ticket)
+    def create(
+      @[AC::Param::Info(description: "process the ticket before answering")]
+      wait : Bool = false,
+      @[AC::Param::Info(description: "investigate without recording an incident or posting anything; implies wait")]
+      dry_run : Bool = false,
+      @[AC::Param::Info(description: "on a dry run, investigate the ticket as it was raised: later comments and tickets are hidden")]
+      as_created : Bool = false,
+    ) : TicketOutcome
+      handle(read { SupportTicket.from_json(request_body) }, wait, dry_run, as_created)
     end
 
     # a Jira Cloud webhook (issue created, updated or commented) or a Jira issue document
     @[AC::Route::POST("/jira", status_code: HTTP::Status::ACCEPTED)]
-    def jira : IncidentReport
-      ticket = read { SupportTicket.from_jira(request_body) }
-      AISupportAgent.ingest_ticket(ticket)
+    def jira(
+      @[AC::Param::Info(description: "process the ticket before answering")]
+      wait : Bool = false,
+      @[AC::Param::Info(description: "investigate without recording an incident or posting anything; implies wait")]
+      dry_run : Bool = false,
+      @[AC::Param::Info(description: "on a dry run, investigate the ticket as it was raised: later comments and tickets are hidden")]
+      as_created : Bool = false,
+    ) : TicketOutcome
+      handle(read { SupportTicket.from_jira(request_body) }, wait, dry_run, as_created)
     end
 
     # the open or most recent incident for a ticket reference
@@ -45,10 +57,21 @@ module AISupportAgent
         raise Error::NotFound.new("no incident for ticket #{reference}")
     end
 
+    # Processes the ticket in the background, or before answering when asked to wait or for a dry run.
+    private def handle(ticket : SupportTicket, wait : Bool, dry_run : Bool, as_created : Bool) : TicketOutcome
+      return AISupportAgent.ingest_ticket(ticket, deliver: false, persist: false, replay: as_created) if dry_run
+      return AISupportAgent.ticket_processor.process_now(ticket) if wait
+      if AISupportAgent.ticket_processor.enqueue(ticket)
+        TicketOutcome.new(ticket.reference, "accepted")
+      else
+        TicketOutcome.new(ticket.reference, "repeat", "the ticket is already being processed")
+      end
+    end
+
     # @returns the ticket the block reads; a ticket the block rejects becomes a 422
     private def read(& : -> SupportTicket) : SupportTicket
       yield
-    rescue error : ArgumentError
+    rescue error : ArgumentError | JSON::ParseException | TypeCastError | KeyError
       raise Error::UnprocessableEntity.new(error.message)
     end
 
