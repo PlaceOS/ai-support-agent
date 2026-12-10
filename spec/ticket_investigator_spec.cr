@@ -57,6 +57,19 @@ module AISupportAgent
       session.tools.map(&.name).should contain "placeos_read"
     end
 
+    it "says when the instance is read through its REST API" do
+      AISupportAgent.stub_no_mcp("https://legacy.placeos.run")
+      environment = PlaceEnvironment.new(name: "Legacy production", uri: "https://legacy.placeos.run", api_secret: "k.s")
+      model = ScriptedModel.new([ScriptedModel.submit] of ModelTurn | Exception)
+
+      AISupportAgent.investigate(model, routing: TicketRouting.new("Legacy", environment, "service desk organisation Legacy"))
+
+      session = model.sessions.first
+      session.texts.first.should contain "It is read through its REST API with placeos_get"
+      session.tools.map(&.name).should contain "placeos_get"
+      session.tools.map(&.name).should_not contain "placeos_read"
+    end
+
     it "reminds a model that answers in prose, then gives up" do
       reminded = ScriptedModel.new([ScriptedModel.text("I think it is the mailbox."), ScriptedModel.submit] of ModelTurn | Exception)
       AISupportAgent.investigate(reminded).finished?.should be_true

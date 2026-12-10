@@ -17,8 +17,9 @@ module AISupportAgent
   end
 
   # The tools the investigating model can call. PlaceOS access goes through the
-  # instance's MCP servers with `call_read_only` only; the service desk and the
-  # PlaceOS source code are read directly.
+  # instance's MCP servers with `call_read_only` only, or, where a server predates
+  # MCP, through GET requests on an allowlist of its REST resources. The service
+  # desk and the PlaceOS source code are read directly.
   class InvestigationTools
     MAX_RESULT_CHARS = 16_000
     MAX_LOG_SECONDS  =     30
@@ -30,6 +31,9 @@ module AISupportAgent
 
     @engine : PlaceOSMCP? = nil
     @workplace : PlaceOSMCP? = nil
+    @rest : PlaceOSRest? = nil
+    @mcp : {Bool, Bool}? = nil
+    @use_mcp = true
     @trees = {} of String => Array(String)
 
     # @param reference the ticket under investigation, left out of history searches
@@ -38,6 +42,8 @@ module AISupportAgent
       if environment = @environment
         @engine = environment.engine_mcp
         @workplace = environment.workplace_mcp
+        @rest = environment.rest
+        @use_mcp = environment.mcp?
       end
     end
 
@@ -45,17 +51,53 @@ module AISupportAgent
       !@engine.nil?
     end
 
+    # which of the engine and workplace servers have MCP, probed once
+    private def mcp : {Bool, Bool}
+      @mcp ||= @use_mcp ? {@engine.try(&.available?) || false, @workplace.try(&.available?) || false} : {false, false}
+    end
+
+    # the servers read through placeos_get instead of MCP
+    private def rest_servers : Array(String)
+      return [] of String unless placeos?
+      engine, workplace = mcp
+      servers = [] of String
+      servers << "engine" unless engine
+      servers << "workplace" unless workplace
+      servers
+    end
+
+    private def mcp_servers : Array(String)
+      return [] of String unless placeos?
+      %w(engine workplace) - rest_servers
+    end
+
+    # How the instance is read, for the opening message; nil without access.
+    def access_note : String?
+      return nil unless placeos?
+      rest = rest_servers
+      return "through its MCP servers" if rest.empty?
+      return "through its REST API with placeos_get" + (@use_mcp ? ": its release predates the PlaceOS MCP servers" : "") if rest.size == 2
+      "through the #{mcp_servers.first} MCP server, and the #{rest.first} REST API with placeos_get (no MCP server there)"
+    end
+
     def specs : Array(ToolSpec)
       tools = [] of ToolSpec
-      if placeos?
+      unless (servers = mcp_servers).empty?
+        enum_json = servers.to_json
         tools << tool("placeos_toolboxes", "Lists the toolboxes of a PlaceOS MCP server. server is engine (systems/rooms, zones, modules, drivers, settings, triggers, cluster, repositories, users, signage, history) or workplace (staff API: bookings, calendar events, room mailboxes, tenants and their booking limits, staff directory, visitors).",
-          %({"type":"object","properties":{"server":{"type":"string","enum":["engine","workplace"]}},"required":["server"]}))
+          %({"type":"object","properties":{"server":{"type":"string","enum":#{enum_json}}},"required":["server"]}))
         tools << tool("placeos_tools", "Lists the read-only tools in one toolbox with their arguments.",
-          %({"type":"object","properties":{"server":{"type":"string","enum":["engine","workplace"]},"toolbox":{"type":"string"}},"required":["server","toolbox"]}))
+          %({"type":"object","properties":{"server":{"type":"string","enum":#{enum_json}},"toolbox":{"type":"string"}},"required":["server","toolbox"]}))
         tools << tool("placeos_read", "Runs one read-only PlaceOS tool, named as placeos_tools lists it, with its arguments. List tools take q (search text), limit and offset. Times are unix epoch seconds.",
-          %({"type":"object","properties":{"server":{"type":"string","enum":["engine","workplace"]},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool"]}))
-        tools << tool("placeos_resource", "Reads a PlaceOS resource: placeos://modules/{id}/state (all status values of a module), placeos://modules/{id}/state/{key}, placeos://systems/{sys_id}/{module_slug}/{key}, or placeos://modules/{id}/logs?seconds=20&level=debug (captures the module's live debug output for up to #{MAX_LOG_SECONDS} seconds; it shows only what happens during the capture).",
-          %({"type":"object","properties":{"uri":{"type":"string"}},"required":["uri"]}))
+          %({"type":"object","properties":{"server":{"type":"string","enum":#{enum_json}},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool"]}))
+        if servers.includes?("engine")
+          tools << tool("placeos_resource", "Reads a PlaceOS resource: placeos://modules/{id}/state (all status values of a module), placeos://modules/{id}/state/{key}, placeos://systems/{sys_id}/{module_slug}/{key}, or placeos://modules/{id}/logs?seconds=20&level=debug (captures the module's live debug output for up to #{MAX_LOG_SECONDS} seconds; it shows only what happens during the capture).",
+            %({"type":"object","properties":{"uri":{"type":"string"}},"required":["uri"]}))
+        end
+      end
+      unless (servers = rest_servers).empty?
+        tools << tool("placeos_get", "Reads the PlaceOS REST API with a GET request, for a server without MCP. server engine is rest-api (/api/engine/v2), workplace is staff-api (/api/staff/v1). path is relative to that base and may carry a query string, e.g. systems?q=10.02, systems/sys-123/settings, modules/mod-123/state. Lists take q, limit and offset; times are unix epoch seconds. The result starts with the HTTP status and, for lists, the total count.",
+          %({"type":"object","properties":{"server":{"type":"string","enum":#{servers.to_json}},"path":{"type":"string"},"query":{"type":"object","description":"extra query parameters; arrays are joined with commas"}},"required":["server","path"]}))
       end
       if @jira
         tools << tool("support_history", "Searches resolved PlaceOS service desk tickets with Jira text search and returns each one's summary, customer, resolution, Root cause and the last staff replies. Use it for precedent: the same customer, the same symptom, the same integration.",
@@ -165,8 +207,16 @@ module AISupportAgent
         text, error = server(input).read(string(input, "tool"), arguments)
         {text, !error}
       when "placeos_resource"
+        raise ArgumentError.new("the engine MCP server is not available on this instance; use placeos_get") unless mcp_servers.includes?("engine")
         uri = InvestigationTools.bounded_resource(string(input, "uri"))
         {(@engine || raise ArgumentError.new("no PlaceOS access")).read_resource(uri), true}
+      when "placeos_get"
+        server = string(input, "server")
+        raise ArgumentError.new("the #{server} server is read through its MCP tools") unless rest_servers.includes?(server)
+        query = input["query"]?.try(&.as_h?) || {} of String => JSON::Any
+        status, total, body = (@rest || raise ArgumentError.new("no PlaceOS access")).get(server, string(input, "path"), query)
+        heading = total ? "HTTP #{status} (total #{total})" : "HTTP #{status}"
+        {"#{heading}\n#{InvestigationTools.mask_secrets(body)}", (200..299).includes?(status)}
       when "support_history"
         {support_history(input), true}
       when "support_ticket"
@@ -181,8 +231,10 @@ module AISupportAgent
     end
 
     private def server(input : JSON::Any) : PlaceOSMCP
-      mcp = string(input, "server") == "workplace" ? @workplace : @engine
-      mcp || raise ArgumentError.new("this ticket's PlaceOS instance is not accessible")
+      name = string(input, "server")
+      raise ArgumentError.new("the #{name} server has no MCP on this instance; use placeos_get") if rest_servers.includes?(name)
+      client = name == "workplace" ? @workplace : @engine
+      client || raise ArgumentError.new("this ticket's PlaceOS instance is not accessible")
     end
 
     # Only placeos:// resources, and log captures held to `MAX_LOG_SECONDS`.

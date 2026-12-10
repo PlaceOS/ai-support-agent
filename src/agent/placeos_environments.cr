@@ -15,6 +15,7 @@ module AISupportAgent
   # ```
   #
   # `aliases` are names people use for the instance in tickets, matched as whole words.
+  # `mcp: false` reads the instance through its REST API even where it has MCP servers.
   struct PlaceEnvironment
     include JSON::Serializable
 
@@ -29,10 +30,12 @@ module AISupportAgent
     getter hosts : Array(String) = [] of String
     getter aliases : Array(String) = [] of String
     getter? insecure : Bool = false
+    getter? mcp : Bool = true
 
     def initialize(@name : String, @uri : String, @api_secret : String? = nil, @api_key_env : String? = nil, @stage : String = "production",
                    @organisations : Array(String) = [] of String, @email_domains : Array(String) = [] of String,
-                   @hosts : Array(String) = [] of String, @aliases : Array(String) = [] of String, @insecure : Bool = false)
+                   @hosts : Array(String) = [] of String, @aliases : Array(String) = [] of String, @insecure : Bool = false,
+                   @mcp : Bool = true)
     end
 
     # the API key, from `api_key_env` when one is named
@@ -52,6 +55,10 @@ module AISupportAgent
 
     def workplace_mcp : PlaceOSMCP
       PlaceOSMCP.new("#{uri.rstrip('/')}/api/staff/v1/mcp", credential.not_nil!, insecure?)
+    end
+
+    def rest : PlaceOSRest
+      PlaceOSRest.new(uri.rstrip('/'), credential.not_nil!, insecure?)
     end
   end
 

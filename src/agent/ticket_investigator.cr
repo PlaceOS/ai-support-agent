@@ -127,7 +127,7 @@ module AISupportAgent
 
   # Investigates a ticket the way a support engineer would: reads it, looks the
   # reported records up on the customer's instance through the read-only MCP
-  # tools, checks how earlier tickets like it were resolved, reads source code
+  # tools (or GET requests where the instance predates MCP), checks how earlier tickets like it were resolved, reads source code
   # where behaviour matters, then submits evidence-backed findings.
   class TicketInvestigator
     MAX_TURNS     = 80
@@ -165,6 +165,14 @@ module AISupportAgent
          "10.02" or "Level 6"), then read the system, its modules and their state, runtime errors, settings, the
          drivers and, for booking problems, the room's calendar events and bookings for the time in question. Read
          the change history around the time the problem started. Prefer reading over guessing.
+         On an instance older than PlaceOS 2.2610.1 there is no MCP server; placeos_get reads its REST API instead.
+         Useful engine paths: systems?q=10.02, systems/{sys_id}, systems/{sys_id}/zones, systems/{sys_id}/settings,
+         systems/{sys_id}/{Module_1} (the state of a system's module, such as Bookings_1), modules?control_system_id=,
+         modules/{id}, modules/{id}/state, modules/{id}/error, modules/{id}/settings, drivers/{id}, zones?tags=level,
+         zones/{id}, metadata/{zone_id}, settings?parent_id=, triggers, users?q=, domains, authentications, cluster,
+         repositories. Workplace paths: events?system_ids=&period_start=&period_end=, events/{id}?system_id=,
+         bookings?type=desk&zones=&period_start=&period_end=, calendars/availability, tenants, people?q=, guests?q=.
+         Routes added in later releases answer 404 there.
       3. Search support_history for precedent: first the same customer, then the same symptom or integration. Read
          the most relevant ticket with support_ticket. Say how the precedent was resolved.
       4. When the behaviour depends on code, read it: find the driver or app source with source_files and
@@ -230,7 +238,7 @@ module AISupportAgent
         TicketInvestigation.new(findings, error, model.provider, model.model, tools.trail, input_tokens, output_tokens, (Time.instant - started).total_seconds.round(1))
       end
 
-      turn = session.start(TicketInvestigator.opening(ticket, triage, routing, hints, images.size), images)
+      turn = session.start(TicketInvestigator.opening(ticket, triage, routing, hints, images.size, tools.access_note), images)
       MAX_TURNS.times do
         input_tokens += turn.input_tokens
         output_tokens += turn.output_tokens
@@ -288,13 +296,15 @@ module AISupportAgent
     end
 
     # The opening message: the ticket, what the agent knows about where it applies, and the time.
-    def self.opening(ticket : SupportTicket, triage : TicketTriage, routing : TicketRouting, hints : TicketExtraction, image_count : Int32) : String
+    # @param access how the instance is read, from `InvestigationTools#access_note`
+    def self.opening(ticket : SupportTicket, triage : TicketTriage, routing : TicketRouting, hints : TicketExtraction, image_count : Int32, access : String? = nil) : String
       String.build do |io|
         io << "Investigate service desk ticket " << ticket.reference << ".\n\n"
         io << "## Where it applies\n"
         io << "Customer: " << (routing.customer || "unknown") << '\n'
         if routing.access?
           io << "PlaceOS instance you can read: " << routing.environment << " (" << routing.uri << "), chosen because " << routing.reason << ".\n"
+          access.try { |note| io << "It is read " << note << ".\n" }
         else
           io << "PlaceOS access: none (" << routing.reason << "). The PlaceOS tools are not available for this ticket.\n"
         end
