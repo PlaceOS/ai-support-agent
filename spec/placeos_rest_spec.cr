@@ -28,6 +28,11 @@ module AISupportAgent
       params["limit"].should eq "50"
     end
 
+    it "accepts ids containing a tilde" do
+      PlaceOSRest.request_target("engine", "modules/mod-GH~ZV4Iyl_/state", none)[0].should eq "/api/engine/v2/modules/mod-GH~ZV4Iyl_/state"
+      PlaceOSRest.request_target("engine", "systems/sys-EsZswhjq~V/Floorsense_1", none)[0].should eq "/api/engine/v2/systems/sys-EsZswhjq~V/Floorsense_1"
+    end
+
     it "keeps a caller's limit and adds none below a single record" do
       URI.parse(PlaceOSRest.request_target("engine", "systems?q=10.02&limit=5", none)[0]).query_params["limit"].should eq "5"
       PlaceOSRest.request_target("engine", "systems/sys-1", none)[0].should eq "/api/engine/v2/systems/sys-1"

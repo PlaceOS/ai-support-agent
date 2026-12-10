@@ -25,7 +25,8 @@ module AISupportAgent
       camera proxy details download redirect url edit new token resource_token control ai qr_code qr_code.svg qr_code.png
       remote_default_branch remote_branches remote_commits remote_tags invitations
     )
-    SEGMENT         = /\A[A-Za-z0-9_.@:+\-]+\z/
+    # PlaceOS ids can contain `~`, e.g. mod-GH~ZV4Iyl_
+    SEGMENT         = /\A[A-Za-z0-9_.@:+~\-]+\z/
     MAX_BODY_BYTES  = 1_000_000
     DEFAULT_LIMIT   = "50"
     MAX_LOG_SECONDS = 30
