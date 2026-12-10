@@ -8,6 +8,12 @@ module AISupportAgent
   # `call_read_only` and resources/read.
   class PlaceOSMCP
     class Error < Exception
+      # the HTTP status when the server answered with one other than 2xx
+      getter status : Int32?
+
+      def initialize(message : String, @status : Int32? = nil)
+        super(message)
+      end
     end
 
     PROTOCOL_VERSION = "2025-06-18"
@@ -20,6 +26,19 @@ module AISupportAgent
     @mutex = Mutex.new
 
     def initialize(@url : String, @api_key : String, @insecure : Bool = false, @timeout : Time::Span = 60.seconds)
+    end
+
+    # Whether the instance has this MCP server. rest-api and staff-api releases
+    # before PlaceOS 2.2610.1 answer 404. Any other failure counts as available,
+    # so it is reported when a tool runs.
+    def available? : Bool
+      ensure_initialized
+      true
+    rescue error : Error
+      error.status != 404
+    rescue error
+      AISupportAgent::Log.debug(exception: error) { "MCP probe of #{@url} failed" }
+      true
     end
 
     # the toolboxes as the server lists them
@@ -112,7 +131,7 @@ module AISupportAgent
       id = (@next_id += 1)
       body = {jsonrpc: "2.0", id: id, method: method, params: params}.to_json
       response = post(body, timeout)
-      raise Error.new("MCP #{method} returned HTTP #{response.status_code}: #{response.body[0, 300]}") unless response.success?
+      raise Error.new("MCP #{method} returned HTTP #{response.status_code}: #{response.body[0, 300]}", response.status_code) unless response.success?
       @session_id ||= response.headers["Mcp-Session-Id"]?
       message = PlaceOSMCP.message_for(response, id) || raise Error.new("MCP #{method} returned no response")
       if error = message["error"]?
